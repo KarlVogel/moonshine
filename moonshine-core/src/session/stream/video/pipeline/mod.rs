@@ -6,6 +6,7 @@
 mod dmabuf;
 mod hdr_sei;
 
+use metrics::{gauge, histogram};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -264,6 +265,22 @@ async fn run_packet_consumer(
 	let mut last_summary_time = std::time::Instant::now();
 	let frame_interval_us = 1_000_000 / ctx.fps as u128;
 
+	let m_channel_wait_ms = histogram!("frame_stat_histograms_ms", "step" => "channel_wait", "type" => "video");
+	let m_import_ms = histogram!("frame_stat_histograms_ms", "step" => "import", "type" => "video");
+	let m_convert_ms_keyf = histogram!("frame_stat_histograms_ms", "step" => "convert_kf", "type" => "video");
+	let m_convert_ms_nonkeyf = histogram!("frame_stat_histograms_ms", "step" => "convert", "type" => "video");
+	let m_submit_ms = histogram!("frame_stat_histograms_ms", "step" => "submit", "type" => "video");
+	let m_consumer_queue_ms = histogram!("frame_stat_histograms_ms", "step" => "consumer_queue", "type" => "video");
+	let m_encode_wait_ms = histogram!("frame_stat_histograms_ms", "step" => "encode_wait", "type" => "video");
+	let m_packetize_ms = histogram!("frame_stat_histograms_ms", "step" => "packetize", "type" => "video");
+	let m_send_ms = histogram!("frame_stat_histograms_ms", "step" => "send", "type" => "video");
+	let m_total_ms = histogram!("frame_stat_histograms_ms", "step" => "total", "type" => "video");
+	let m_encoded_bytes = gauge!("encoded_bytes", "type" => "video");
+
+	let m_gpu_time_ns = histogram!("frame_stat_histograms_ns", "step" => "gpu_time", "type" => "video");
+	let m_frame_latency_ns = histogram!("frame_stat_histograms_ns", "step" => "frame_latency", "type" => "video");
+	let m_wall_latency_ns = histogram!("frame_stat_histograms_ns", "step" => "wall_latency", "type" => "video");
+
 	// Driven by the message channel: one `Frame` per submitted frame. When the
 	// encoding thread drops its sender, this loop ends after the last frame.
 	while let Some(msg) = ctx_rx.recv().await {
@@ -384,6 +401,27 @@ async fn run_packet_consumer(
 				"SPIKE: frame latency exceeds {}us",
 				frame_interval_us
 			);
+		}
+
+		m_channel_wait_ms.record(frame_context.channel_wait.as_micros() as f64);
+		m_import_ms.record(frame_context.import.as_micros() as f64);
+		if is_key_frame {
+			m_convert_ms_keyf.record(frame_context.convert.as_micros() as f64);
+		} else {
+			m_convert_ms_nonkeyf.record(frame_context.convert.as_micros() as f64);
+		}
+		m_submit_ms.record(frame_context.submit.as_micros() as f64);
+		m_consumer_queue_ms.record(consumer_queue_dur.as_micros() as f64);
+		m_encode_wait_ms.record(encode_wait_dur.as_micros() as f64);
+		m_packetize_ms.record(packetize_dur.as_micros() as f64);
+		m_send_ms.record(send_dur.as_micros() as f64);
+		m_total_ms.record(total.as_micros() as f64);
+		m_encoded_bytes.set(encoded_bytes as f64);
+
+		if let Some(stats) = packet.stats {
+			m_gpu_time_ns.record(stats.gpu_time_ns as f64);
+			m_frame_latency_ns.record(stats.frame_latency_ns as f64);
+			m_wall_latency_ns.record(stats.wall_latency_ns as f64);
 		}
 
 		latency_samples.push(LatencySample {

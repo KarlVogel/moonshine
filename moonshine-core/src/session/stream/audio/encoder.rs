@@ -1,5 +1,6 @@
 use async_shutdown::ShutdownManager;
 use fec_rs::ReedSolomon;
+use metrics::histogram;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -155,6 +156,10 @@ impl AudioEncoderInner {
 			});
 		}
 
+		let m_encrypt_ms = histogram!("audio_stat_histograms_ms", "step" => "encrypt", "type" => "audio");
+		let m_encode_ms = histogram!("audio_stat_histograms_ms", "step" => "encode", "type" => "audio");
+		let m_fec_ms = histogram!("audio_stat_histograms_ms", "step" => "fec", "type" => "audio");
+
 		while !stop.is_shutdown_triggered() {
 			let frame = match frame_rx.recv() {
 				Ok(frame) => frame,
@@ -164,8 +169,8 @@ impl AudioEncoderInner {
 				},
 			};
 
-			// TODO: Figure out the 1000 / 90 value.
-			let timestamp = ((std::time::Instant::now() - stream_start_time).as_micros() / (1000 / 90)) as u32;
+			let timestamp = ((std::time::Instant::now() - stream_start_time).as_micros() * 90 / 1000) as u32;
+			let t_start = std::time::Instant::now();
 			let encoded_size = match encoder.encode_float(&frame.buf, &mut encoded_audio) {
 				Ok(encoded_size) => encoded_size,
 				Err(e) => {
@@ -181,10 +186,12 @@ impl AudioEncoderInner {
 					continue;
 				},
 			};
+			let t_encode = std::time::Instant::now();
+			let t_encode_dur = t_encode.duration_since(t_start);
+			m_encode_ms.record(t_encode_dur.as_micros() as f64);
 
 			// Read current keys from watch channel.
 			let keys = &*keys_rx.borrow();
-
 			// Encrypt the audio data if encryption is enabled.
 			let payload = match encrypt {
 				true => {
@@ -205,6 +212,9 @@ impl AudioEncoderInner {
 				},
 				false => encoded_audio[..encoded_size].to_vec(),
 			};
+			let t_encrypt = std::time::Instant::now();
+			let t_encrypt_dur = t_encode.duration_since(t_encrypt);
+			m_encrypt_ms.record(t_encrypt_dur.as_micros() as f64);
 
 			let shard = &mut shards[sequence_number as usize % NR_DATA_SHARDS];
 
@@ -306,6 +316,8 @@ impl AudioEncoderInner {
 					}
 				}
 			}
+			let t_fec_dur = t_encode.duration_since(t_encrypt);
+			m_fec_ms.record(t_fec_dur.as_micros() as f64);
 
 			// Return the empty frame for recycling.
 			let _ = frame_recycle_tx.try_send(AudioFrame {

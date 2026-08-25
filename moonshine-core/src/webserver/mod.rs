@@ -4,6 +4,8 @@ use std::{
 	net::{IpAddr, SocketAddr, ToSocketAddrs},
 	path::PathBuf,
 	str::FromStr,
+	sync::Arc,
+	time::Duration,
 };
 
 use async_shutdown::ShutdownManager;
@@ -17,6 +19,7 @@ use hyper::{
 use hyper_util::rt::tokio::TokioIo;
 use image::ImageFormat;
 use image::imageops::FilterType;
+use metrics_exporter_prometheus::{Matcher, NativeHistogramConfig, PrometheusBuilder, PrometheusHandle};
 use network_interface::NetworkInterfaceConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -92,6 +95,7 @@ pub struct Webserver {
 	supported_codecs: u32,
 	hdr_supported: bool,
 	shutdown: ShutdownManager<ShutdownReason>,
+	metrics: Arc<PrometheusHandle>,
 }
 
 impl Webserver {
@@ -124,6 +128,21 @@ impl Webserver {
 			supported_codecs,
 			hdr_supported,
 			shutdown: shutdown.clone(),
+			metrics: Arc::new(
+				PrometheusBuilder::new()
+					.set_native_histogram_for_metric(
+						Matcher::Suffix("_histograms_ms".to_string()),
+						NativeHistogramConfig::new(1.05, 160, 1e-9).expect("failed to configure native histograms"),
+					)
+					.set_native_histogram_for_metric(
+						Matcher::Suffix("_histograms_ns".to_string()),
+						NativeHistogramConfig::new(1.01, 160, 1e-9).expect("failed to configure native histograms"),
+					)
+					.set_bucket_duration(Duration::from_secs(60))
+					.expect("failed to configure bucket duration")
+					.install_recorder()
+					.expect("failed to install recorder"),
+			),
 		};
 
 		// Run HTTP webserver.
@@ -313,6 +332,17 @@ impl Webserver {
 		Ok(server)
 	}
 
+	fn metrics_response(&self) -> Response<Full<Bytes>> {
+		let mut response = Response::new(Full::new(Bytes::from(self.metrics.render_protobuf())));
+		response.headers_mut().insert(
+			header::CONTENT_TYPE,
+			HeaderValue::from_static(
+				"application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited",
+			),
+		);
+		response
+	}
+
 	async fn serve(
 		&self,
 		request: Request<hyper::body::Incoming>,
@@ -332,6 +362,7 @@ impl Webserver {
 		let response = if https {
 			match (request.method(), request.uri().path()) {
 				(&Method::GET, "/serverinfo") => self.server_info(params, local_address, mac_address, https).await,
+				(&Method::GET, "/metrics") => self.metrics_response(),
 				(&Method::GET, "/applist") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
@@ -386,6 +417,7 @@ impl Webserver {
 			}
 		} else {
 			match (request.method(), request.uri().path()) {
+				(&Method::GET, "/metrics") => self.metrics_response(),
 				(&Method::GET, "/serverinfo") => self.server_info(params, local_address, mac_address, https).await,
 				(&Method::GET, "/pair") => {
 					if !self.webserver_config.enable_pairing {
